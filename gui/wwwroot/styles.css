@@ -362,6 +362,11 @@ body.pbi.dark .filters-sub { border-top-color: #2f3742; }
 body.pbi #keyGate { background: #fff; border: 1px solid var(--border); border-radius: 2px; padding: 28px; }
 body.pbi.dark #keyGate { background: var(--panel); }
 
+/* Product name: short title with the full expansion as a small muted note beside it */
+.expand { margin-left: 10px; font-size: 12px; font-weight: 400; letter-spacing: 0; color: var(--muted); vertical-align: middle; }
+header h1 .expand { font-size: 14px; }
+@media (max-width: 900px) { .viewer-head h2 .expand { display: block; margin: 2px 0 0; } }
+
 /* Header actions (theme toggle + back) */
 .head-actions { display: flex; gap: 8px; align-items: center; }
 

@@ -1,4 +1,6 @@
-# Token Usage Report
+# NICE-NCO
+
+*No-code Infrastructure Cloud Infrastructure · No-code Cost Observability* — the Foundry token usage report (this repository's project name is Token Usage Report).
 
 A **minimal .NET App Service web app** that pulls **Azure OpenAI / AI Foundry token usage**
 from Application Insights (API Management token metrics or Foundry / GenAI telemetry), enriches it with
