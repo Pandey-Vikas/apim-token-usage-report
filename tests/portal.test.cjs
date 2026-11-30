@@ -319,10 +319,15 @@ test('filters narrow the records and idle rows disappear when a model is chosen 
   const count = (filter) => Number(p.run(`applyFilters(flatten(window.report), ${JSON.stringify(filter)}).length`));
   assert.equal(count({}), 4); // 2 usage rows + idle agent Sleepy + unlinked project p2
   assert.equal(count({ hideIdle: true }), 2);
-  assert.equal(count({ model: 'gpt-4o-mini-2024-07-18' }), 2);
-  assert.equal(count({ agent: 'Sleepy' }), 1);
+  assert.equal(count({ models: ['gpt-4o-mini-2024-07-18'] }), 2);
+  assert.equal(count({ agents: ['Sleepy'] }), 1);
+  assert.equal(count({ agents: ['Alpha', 'Sleepy'] }), 3);
   assert.equal(count({ projectId: PROJECT_B }), 1);
   assert.equal(count({ subscriptionId: SUB2 }), 0);
+  assert.equal(count({ region: 'eastus2' }), 4, 'both Foundry resources are in eastus2');
+  assert.equal(count({ region: 'westus' }), 0);
+  assert.equal(count({ tenantId: 't' }), 4);
+  assert.equal(count({ tenantId: 'other' }), 0);
 });
 
 test('cost is a lower bound when some rows have no price, and reported cost wins over the estimate', () => {
@@ -393,8 +398,8 @@ test('week breakdown adds period rows under each leaf, in chronological order', 
   assert.deepEqual(periods, [['Period', 'Week of 23 Nov', 1650], ['Period', 'Week of 30 Nov', 10]]);
 });
 
-const tick = () => new Promise((r) => setImmediate(r));
-const settle = async () => { for (let i = 0; i < 8; i++) await tick(); };
+const tick0 = () => new Promise((r) => setImmediate(r));
+const settle = async () => { for (let i = 0; i < 8; i++) await tick0(); };
 
 test('hosted: a #key= link opens the report, sends the key as a header and removes it from the address bar', async () => {
   const p = portal({ '/api/usage': report() }, { hosted: true, hash: '#key=s3cret%2Fkey' });
@@ -447,11 +452,22 @@ test('the local portal is unaffected by hosted mode and sends no API key', async
 
 // ---------------------------------------------------------------- dashboard behaviour
 
+// Current value of a multi-select filter as a plain array (the page runs in another realm).
+const filt = (p, field) => JSON.parse(p.run(`JSON.stringify(dash.filters.${field})`));
+// Ticks (or unticks) one entry in a multi-select filter list, the way a click on its checkbox would.
+function tick(p, control, value, checked = true) {
+  const list = p.get(control + 'List');
+  const row = list.options.find((r) => r.options && r.options.some((c) => c.dataset && c.dataset.value === value));
+  assert.ok(row, `no ${value} in ${control}`);
+  const cb = row.options.find((c) => c.dataset && c.dataset.value === value);
+  cb.checked = checked;
+  cb.listeners.change();
+}
+
 function dashboardPortal(responses) {
   const p = portal({ '/api/status': { account: { tenantId: 't' } }, '/api/tenants': { tenants: [{ tenantId: 't', displayName: 'Contoso' }] }, ...responses });
   p.context.window.currentTenantId = 't';
   p.run(`dash.allSubs = [{ id: '${SUB1}', name: 'Prod' }]; dash.scope = new Set(['${SUB1}']);`);
-  p.get('dashSource').value = 'local';
   p.get('reportStartDate').value = '2026-11-23';
   p.get('reportEndDate').value = '2026-11-29';
   return p;
@@ -509,20 +525,11 @@ test('warnings are listed with their scope', async () => {
   assert.match(p.get('warningList').allText, /\[ai1\] Could not query/);
 });
 
-test('the deployed-app source calls the app proxy instead of using local credentials', async () => {
-  const p = dashboardPortal({ '/api/app-usage': report() });
-  p.get('dashSource').value = 'app';
-  p.get('dashSource').options = [{ value: 'local' }, { value: 'app', selected: true }];
-  await p.context.runReport();
-  assert.ok(p.requests.some((r) => r.url === '/api/app-usage'));
-  assert.ok(!p.requests.some((r) => r.url === '/api/usage'));
-});
-
 test('a run without any subscription in scope is refused before calling Azure', async () => {
   const p = dashboardPortal({});
   p.run('dash.scope = new Set()');
   await p.context.runReport();
-  assert.match(p.get('viewerStatus').textContent, /at least one subscription/);
+  assert.match(p.get('viewerStatus').textContent, /No subscriptions are available/);
   assert.equal(p.requests.length, 0);
 });
 
@@ -625,23 +632,29 @@ test('clicking a top agent or model filters the whole dashboard; clicking again 
   const rowFor = (box, name) => p.get(box).options.find((r) => (r.allText || '').includes(name));
 
   rowFor('topAgents', 'Beta').listeners.click();
-  assert.equal(p.run('dash.filters.agent'), 'Beta');
+  assert.deepEqual(filt(p, 'agents'), ['Beta']);
+  assert.deepEqual(filt(p, 'models'), ['gpt-4.1-mini-2025-04-14'], 'the models Beta used are selected with it');
   assert.match(p.get('kpiCards').allText, /330/);
   assert.ok(!/1,980/.test(p.get('kpiCards').allText));
-  assert.match(p.get('activeFilters').textContent, /Agent = /);
+  assert.match(p.get('activeFilters').textContent, /Agents = Beta/);
   assert.equal(p.get('btnClearFilters').disabled, false);
-  // the agent list keeps showing every agent so the selection can be switched; the model list narrows to that agent
+  // both Top 5 lists stay complete so the selection can be switched; selected rows are highlighted
   assert.ok(rowFor('topAgents', 'Alpha'));
-  assert.ok(!(p.get('topModels').allText.includes('gpt-4o-mini')));
+  assert.ok(rowFor('topModels', 'gpt-4o-mini'));
+  assert.ok(/selected/.test(rowFor('topAgents', 'Beta').className));
+  assert.ok(/selected/.test(rowFor('topModels', 'gpt-4.1-mini').className), 'the model Beta used is highlighted');
+  assert.ok(/dim/.test(rowFor('topAgents', 'Alpha').className));
 
   rowFor('topAgents', 'Beta').listeners.click(); // the selected entry toggles off
-  assert.equal(p.run('dash.filters.agent'), '');
+  assert.deepEqual(filt(p, 'agents'), []);
+  assert.deepEqual(filt(p, 'models'), [], 'clearing the agent clears the models that came with it');
   assert.ok(totalCard());
 
   rowFor('topModels', 'gpt-4.1-mini').listeners.click();
-  assert.equal(p.run('dash.filters.model'), 'gpt-4.1-mini-2025-04-14');
+  assert.deepEqual(filt(p, 'models'), ['gpt-4.1-mini-2025-04-14']);
+  assert.deepEqual(filt(p, 'agents'), ['Beta'], 'the agents that used the model are selected with it');
   p.get('btnClearFilters').listeners.click();
-  assert.equal(p.run('JSON.stringify(Object.values(dash.filters).filter(Boolean))'), '[]');
+  assert.deepEqual(filt(p, 'agents').concat(filt(p, 'models')), []);
   assert.equal(p.get('btnClearFilters').disabled, true);
   assert.ok(totalCard());
 });
@@ -673,13 +686,23 @@ test('the report can switch between light and dark and the chart colours follow 
   assert.equal(stroke(), light);
 });
 
-test('Group by explains what it changes for the chosen grain', () => {
+test('the time bucket follows the date range automatically', async () => {
   const p = portal();
-  p.context.setGrain('week');
-  assert.match(p.get('grainHint').textContent, /Monday to Sunday/);
-  assert.match(p.get('grainHint').textContent, /By period/);
-  p.context.setGrain('month');
-  assert.match(p.get('grainHint').textContent, /calendar month/);
+  const g = (a, b) => p.run("autoGrain('" + a + "','" + b + "')");
+  assert.equal(g('2026-11-26', '2026-11-26'), 'day');
+  assert.equal(g('2026-11-01', '2026-12-01'), 'day', '31 days');
+  assert.equal(g('2026-11-01', '2026-12-02'), 'week', '32 days');
+  assert.equal(g('2026-06-01', '2026-11-30'), 'week');
+  assert.equal(g('2026-01-01', '2026-11-30'), 'month');
+  const d = dashboardPortal({ '/api/usage': report() });
+  await d.context.runReport();
+  assert.equal(d.run('dash.grain'), 'day');
+  assert.match(d.get('trendTitle').textContent, /by day/);
+  const long = { ...report(), windowStartUtc: '2026-08-01T00:00:00Z', windowEndUtc: '2026-11-30T12:00:00Z' };
+  const w = dashboardPortal({ '/api/usage': long });
+  await w.context.runReport();
+  assert.equal(w.run('dash.grain'), 'week');
+  assert.match(w.get('trendTitle').textContent, /by week/);
 });
 
 test('latency shows the model call and the whole agent run separately', async () => {
@@ -738,11 +761,103 @@ test('changing a filter re-renders from the loaded report without calling Azure 
   const p = dashboardPortal({ '/api/usage': report() });
   await p.context.runReport();
   const calls = p.requests.length;
-  p.get('fAgent').value = 'Alpha';
-  p.get('fAgent').listeners.change();
+  tick(p, 'fAgent', 'Alpha');
   assert.equal(p.requests.length, calls);
   assert.match(p.get('kpiCards').allText, /1,650/);
   p.get('hideIdle').checked = true;
   p.get('hideIdle').listeners.change();
   assert.ok(!p.get('treeBody').allText.includes('Sleepy'));
+});
+// ---------------------------------------------------------------- agent / model cascade and the new filter layout
+
+// Alpha uses gpt-4o-mini and gpt-4.1; Beta uses gpt-4.1 only; Gamma uses gpt-5 only. Sleepy never ran.
+function cascadeReport() {
+  const fact = (agent, model, total) => ({ day: '2026-11-24', scope: 0, agentId: agent, agentName: agent, model, deployment: model, sku: '',
+    promptTokens: total - 10, completionTokens: 10, cachedTokens: 0, totalTokens: total, calls: 1, errors: 0, durationMsSum: 100, costBasis: '' });
+  const r = report();
+  r.facts = [fact('Alpha', 'gpt-4o-mini', 100), fact('Alpha', 'gpt-4.1', 200), fact('Beta', 'gpt-4.1', 300), fact('Gamma', 'gpt-5', 400)];
+  return r;
+}
+
+test('choosing an agent selects the models it used, and choosing a model selects the agents that used it', async () => {
+  const p = dashboardPortal({ '/api/usage': cascadeReport() });
+  await p.context.runReport();
+
+  tick(p, 'fAgent', 'Alpha');
+  assert.deepEqual(filt(p, 'agents'), ['Alpha']);
+  assert.deepEqual(filt(p, 'models'), ['gpt-4.1', 'gpt-4o-mini'], 'every model Alpha used');
+  assert.match(p.get('kpiCards').allText, /300/, "Alpha's 100 + 200 only");
+
+  tick(p, 'fAgent', 'Gamma');
+  assert.deepEqual(filt(p, 'agents'), ['Alpha', 'Gamma']);
+  assert.deepEqual(filt(p, 'models'), ['gpt-4.1', 'gpt-4o-mini', 'gpt-5']);
+
+  tick(p, 'fAgent', 'Alpha', false);
+  tick(p, 'fAgent', 'Gamma', false);
+  assert.deepEqual(filt(p, 'agents').concat(filt(p, 'models')), [], 'unticking every agent clears the models too');
+
+  tick(p, 'fModel', 'gpt-4.1');
+  assert.deepEqual(filt(p, 'models'), ['gpt-4.1']);
+  assert.deepEqual(filt(p, 'agents'), ['Alpha', 'Beta'], 'both agents that used gpt-4.1');
+  assert.match(p.get('kpiCards').allText, /500/, 'gpt-4.1 usage of Alpha and Beta');
+  assert.match(p.get('fAgentText').textContent, /Alpha \+1 more/);
+
+  tick(p, 'fModel', 'gpt-5');
+  assert.deepEqual(filt(p, 'agents'), ['Alpha', 'Beta', 'Gamma']);
+  p.get('btnClearFilters').listeners.click();
+  assert.deepEqual(filt(p, 'agents').concat(filt(p, 'models')), []);
+  assert.equal(p.get('fAgentText').textContent, 'All agents');
+});
+
+test('filter choices narrow to what the other filters leave, and stale selections are dropped', async () => {
+  const p = dashboardPortal({ '/api/usage': report() });
+  await p.context.runReport();
+  const optionTexts = (id) => p.get(id).options.map((o) => o.textContent);
+  assert.deepEqual(optionTexts('fTenant'), ['All tenants', 'Contoso']);
+  assert.deepEqual(optionTexts('fRegion'), ['All regions', 'eastus2']);
+  assert.ok(optionTexts('fResourceGroup').includes('rg1'));
+  assert.ok(optionTexts('fProject').some((t) => t.includes('acct2 / p2')), 'projects without usage are still choices');
+
+  p.run(`dash.filters.projectId = '${PROJECT_B}'`);
+  p.context.renderAll();
+  assert.ok(!p.get('fAgentList').allText.includes('Alpha'), 'agents narrow to the chosen project');
+
+  p.run("dash.filters.projectId = ''; dash.filters.agents = ['Alpha']; dash.filters.models = ['gpt-4o-mini-2024-07-18']");
+  p.run(`dash.filters.projectId = '${PROJECT_B}'`);
+  p.context.renderAll();
+  assert.deepEqual(filt(p, 'agents').concat(filt(p, 'models')), [], 'selections that no longer exist are removed');
+});
+
+test('the tenant, subscription, region and project selects filter the report', async () => {
+  const p = dashboardPortal({ '/api/usage': report() });
+  await p.context.runReport();
+  const pick = (id, value) => { p.get(id).value = value; p.get(id).listeners.change(); };
+  pick('fRegion', 'eastus2');
+  assert.match(p.get('kpiCards').allText, /1,650/);
+  assert.match(p.get('activeFilters').textContent, /Region = eastus2/);
+  pick('fRegion', '');
+  pick('fProject', PROJECT_B);
+  assert.match(p.get('kpiCards').allText, /\b0\b/);
+  assert.match(p.get('activeFilters').textContent, /Foundry project = /);
+  p.get('btnClearFilters').listeners.click();
+  assert.match(p.get('kpiCards').allText, /1,650/);
+});
+
+test('the header shows the source and who is signed in, and the old controls are gone from the code paths', async () => {
+  const local = dashboardPortal({ '/api/usage': report() });
+  local.run("dash.account = 'vikas@contoso.com'");
+  local.context.setSourceUi();
+  assert.match(local.get('reportSubtitle').textContent, /^Source: live from Azure using your sign-in/);
+  assert.match(local.get('headWho').allText, /Signed in as/);
+  assert.match(local.get('headWho').allText, /vikas@contoso\.com/);
+  await local.context.runReport();
+  assert.match(local.get('reportSubtitle').textContent, /^Source:/, 'running a report does not replace the source with the date range');
+  assert.ok(!/2026-11/.test(local.get('reportSubtitle').textContent));
+  assert.deepEqual(local.requests.map((r) => r.url).filter((u) => u.startsWith('/api/usage')), ['/api/usage']);
+
+  const hosted = portal({ '/api/usage': report() }, { hosted: true, hash: '#key=k' });
+  await settle();
+  assert.match(hosted.get('reportSubtitle').textContent, /live report from this app/);
+  assert.match(hosted.get('headWho').allText, /Address/);
+  assert.match(hosted.get('headWho').allText, /app\.example\.net/);
 });

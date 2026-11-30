@@ -90,12 +90,16 @@ function flatten(report) {
   const tenantName = tenant.name || tenant.id || '';
   const records = [];
   const zero = { prompt: 0, completion: 0, cached: 0, reasoning: 0, cacheWrite: 0, total: 0, calls: 0, errors: 0, durationMs: 0, runs: 0, runMs: 0, reported: null, estimated: null };
+  // The Foundry resource's Azure region, looked up by project so usage rows can be filtered by region.
+  const regionOf = new Map();
+  for (const a of (report.inventory || {}).accounts || []) for (const p of a.projects || []) regionOf.set(p.id.toLowerCase(), a.location || '');
   for (const f of report.facts || []) {
     const s = scopes[f.scope] || {};
     records.push({
       kind: 'usage', day: f.day, tenantId: tenant.id || '', tenant: tenantName,
       subscriptionId: s.subscriptionId || '', subscription: s.subscriptionName || s.subscriptionId || '',
-      resourceGroup: s.resourceGroup || '', account: s.accountName || '', project: s.projectName || '', projectId: s.projectId || '',
+      resourceGroup: s.resourceGroup || '', region: regionOf.get((s.projectId || '').toLowerCase()) || '',
+      account: s.accountName || '', project: s.projectName || '', projectId: s.projectId || '',
       appInsights: s.appInsightsName || '', portalUrl: s.portalUrl || '', appInsightsPortalUrl: s.appInsightsPortalUrl || '',
       agent: f.agentName || f.agentId || '', agentId: f.agentId || '', model: f.model || '', deployment: f.deployment || '', sku: f.sku || '',
       prompt: f.promptTokens, completion: f.completionTokens, cached: f.cachedTokens, total: f.totalTokens, calls: f.calls,
@@ -115,7 +119,7 @@ function flatten(report) {
       const base = {
         ...zero, kind: 'idle', day: '', tenantId: tenant.id || '', tenant: tenantName,
         subscriptionId: a.subscriptionId, subscription: subNames.get(a.subscriptionId.toLowerCase()) || a.subscriptionId,
-        resourceGroup: a.resourceGroup, account: a.name, project: p.name, projectId: p.id, appInsights: links.join(', '),
+        resourceGroup: a.resourceGroup, region: a.location || '', account: a.name, project: p.name, projectId: p.id, appInsights: links.join(', '),
         portalUrl: portalUrlFor(p.id), appInsightsPortalUrl: '', model: '', deployment: '', sku: '', agentId: '', costBasis: '', firstSeen: '', lastSeen: '',
       };
       const agents = p.agents || [];
@@ -130,14 +134,44 @@ function flatten(report) {
   return records;
 }
 
+// Filters: tenant, subscription, resource group, region and project are single choices; agents and models are multi-select
+// (an empty list means "all"). Agents and models are kept in step by the cascade functions below.
 function applyFilters(records, f) {
+  const agents = f.agents || [];
+  const models = f.models || [];
   return records.filter((r) =>
-    (!f.subscriptionId || r.subscriptionId === f.subscriptionId)
+    (!f.tenantId || r.tenantId === f.tenantId)
+    && (!f.subscriptionId || r.subscriptionId === f.subscriptionId)
     && (!f.resourceGroup || r.resourceGroup === f.resourceGroup)
+    && (!f.region || r.region === f.region)
     && (!f.projectId || r.projectId === f.projectId)
-    && (!f.agent || r.agent === f.agent)
-    && (!f.model || r.model === f.model)
+    && (agents.length === 0 || agents.includes(r.agent))
+    && (models.length === 0 || models.includes(r.model))
     && !(f.hideIdle && r.kind === 'idle'));
+}
+
+// Models that the given agents actually used (within the other filters), and the agents that used the given models.
+function modelsOfAgents(records, f, agents) {
+  const rows = applyFilters(records, { ...f, agents, models: [] }).filter((r) => r.kind === 'usage' && r.model);
+  return [...new Set(rows.map((r) => r.model))].sort((a, b) => a.localeCompare(b));
+}
+function agentsOfModels(records, f, models) {
+  const rows = applyFilters(records, { ...f, agents: [], models }).filter((r) => r.kind === 'usage' && r.agent);
+  return [...new Set(rows.map((r) => r.agent))].sort((a, b) => a.localeCompare(b));
+}
+
+// Picking agents selects every model they used; picking models selects every agent that used them.
+function cascadeAgents(records, f, agents) {
+  return { ...f, agents, models: agents.length ? modelsOfAgents(records, f, agents) : [] };
+}
+function cascadeModels(records, f, models) {
+  return { ...f, models, agents: models.length ? agentsOfModels(records, f, models) : [] };
+}
+
+// The time bucket follows the date range: days up to a month, weeks up to about six months, months beyond.
+function autoGrain(startDay, endDay) {
+  const days = Math.round((Date.parse(`${endDay}T00:00:00Z`) - Date.parse(`${startDay}T00:00:00Z`)) / 86400000) + 1;
+  return days <= 31 ? 'day' : days <= 183 ? 'week' : 'month';
 }
 
 const LEVELS = [
@@ -381,7 +415,8 @@ const fmtLast = (s) => (s ? s.replace('T', ' ').slice(0, 16) : '—');
 // ============================================================================
 const dash = {
   report: null, records: [], grain: 'day', expanded: new Set(), scope: new Set(), allSubs: [], hidden: new Set(), trend: null,
-  tenantId: '', tenantName: '', account: '', filters: { subscriptionId: '', resourceGroup: '', projectId: '', agent: '', model: '', hideIdle: false }, byPeriod: false,
+  tenantId: '', tenantName: '', account: '', byPeriod: false,
+  filters: { tenantId: '', subscriptionId: '', resourceGroup: '', region: '', projectId: '', agents: [], models: [], hideIdle: false },
 };
 let liveTimer = null;
 let liveGeneration = 0;
@@ -425,19 +460,10 @@ document.querySelectorAll('#rangeChips .chip').forEach((c) => c.addEventListener
   updateRangeSummary();
 }));
 
-const GRAIN_HELP = {
-  day: 'Each point is one calendar day (UTC). Use it for short ranges and live monitoring.',
-  week: 'Each point is one week, Monday to Sunday (UTC), summing its days. Use it for trends over weeks.',
-  month: 'Each point is one calendar month (UTC), summing its days. Use it for monthly totals and cost.',
-};
-
+// The time bucket (day, week or month) is chosen automatically from the date range; see autoGrain().
 function setGrain(grain) {
   dash.grain = grain;
-  document.querySelectorAll('#grainButtons .chip').forEach((b) => b.classList.toggle('active', b.dataset.grain === grain));
-  $('grainHint').textContent = `${GRAIN_HELP[grain]} It sets the chart, the "By period" table, the peak card, "Break down by period" and the detail CSV export; totals and cost are the same.`;
-  if (dash.report) renderAll();
 }
-document.querySelectorAll('#grainButtons .chip').forEach((b) => b.addEventListener('click', () => setGrain(b.dataset.grain)));
 
 // Light / dark theme for the report; remembered in the browser.
 const THEME_STORE = 'foundryReport.theme';
@@ -456,6 +482,23 @@ function loadTheme() {
 }
 $('btnTheme').addEventListener('click', () => applyTheme(document.body.classList.contains('dark') ? 'light' : 'dark'));
 
+const SINGLE_FILTERS = [
+  { field: 'tenantId', control: 'fTenant', label: 'Tenant', all: 'All tenants', key: (r) => r.tenantId, text: (r) => r.tenant || r.tenantId },
+  { field: 'subscriptionId', control: 'fSubscription', label: 'Subscription', all: 'All subscriptions', key: (r) => r.subscriptionId, text: (r) => r.subscription },
+  { field: 'resourceGroup', control: 'fResourceGroup', label: 'Resource group', all: 'All resource groups', key: (r) => r.resourceGroup, text: (r) => r.resourceGroup },
+  { field: 'region', control: 'fRegion', label: 'Region', all: 'All regions', key: (r) => r.region, text: (r) => r.region },
+  { field: 'projectId', control: 'fProject', label: 'Foundry project', all: 'All Foundry projects', key: (r) => r.projectId, text: (r) => `${r.account} / ${r.project}` },
+];
+const MULTI_FILTERS = [
+  { field: 'agents', control: 'fAgent', label: 'Agents', all: 'All agents', key: (r) => r.agent },
+  { field: 'models', control: 'fModel', label: 'Models', all: 'All models', key: (r) => r.model, usageOnly: true },
+];
+
+// Options of a filter come from the records that match every other single filter, so choices narrow as you filter.
+function matchesSingles(r, f, skipField) {
+  return SINGLE_FILTERS.every((d) => d.field === skipField || !f[d.field] || d.key(r) === f[d.field]);
+}
+
 function distinct(records, keyFn, labelFn) {
   const m = new Map();
   records.forEach((r) => { const k = keyFn(r); if (k && !m.has(k)) m.set(k, labelFn(r)); });
@@ -472,18 +515,64 @@ function fillFilter(id, entries, current, allLabel) {
   return sel.value;
 }
 
+// Multi-select drop-down: a summary line plus a list of checkboxes. An empty selection means "all".
+function multiSummary(selected, allLabel) {
+  if (selected.length === 0) return allLabel;
+  return selected.length === 1 ? selected[0] : `${selected[0]} +${selected.length - 1} more`;
+}
+
+function fillMulti(def, entries, selected) {
+  const list = $(`${def.control}List`);
+  list.innerHTML = '';
+  $(`${def.control}Text`).textContent = multiSummary(selected, def.all);
+  const clear = el('button', 'msel-clear', `${def.all} (clear selection)`);
+  clear.type = 'button';
+  clear.addEventListener('click', () => onMultiChange(def.field, []));
+  list.appendChild(clear);
+  entries.forEach(([value, text]) => {
+    const row = el('label', 'msel-row');
+    const cb = document.createElement('input');
+    cb.type = 'checkbox';
+    cb.checked = selected.includes(value);
+    cb.dataset.value = value;
+    cb.addEventListener('change', () => {
+      const next = new Set(dash.filters[def.field]);
+      if (cb.checked) next.add(value); else next.delete(value);
+      onMultiChange(def.field, [...next]);
+    });
+    row.appendChild(cb);
+    row.appendChild(el('span', '', text));
+    list.appendChild(row);
+  });
+}
+
+function onMultiChange(field, values) {
+  const before = dash.filters;
+  dash.filters = field === 'agents' ? cascadeAgents(dash.records, before, values) : cascadeModels(dash.records, before, values);
+  renderAll();
+}
+
 function refreshFilters() {
   const rs = dash.records;
   const f = dash.filters;
-  f.subscriptionId = fillFilter('fSubscription', distinct(rs, (r) => r.subscriptionId, (r) => r.subscription), f.subscriptionId, 'All subscriptions');
-  f.resourceGroup = fillFilter('fResourceGroup', distinct(rs, (r) => r.resourceGroup, (r) => r.resourceGroup), f.resourceGroup, 'All resource groups');
-  f.projectId = fillFilter('fProject', distinct(rs, (r) => r.projectId, (r) => `${r.account} / ${r.project}`), f.projectId, 'All Foundry projects');
-  f.agent = fillFilter('fAgent', distinct(rs, (r) => r.agent, (r) => r.agent), f.agent, 'All agents');
-  f.model = fillFilter('fModel', distinct(rs, (r) => r.model, (r) => r.model), f.model, 'All models');
+  SINGLE_FILTERS.forEach((d) => {
+    const entries = distinct(rs.filter((r) => matchesSingles(r, f, d.field)), d.key, d.text);
+    f[d.field] = fillFilter(d.control, entries, f[d.field], d.all);
+  });
+  const scoped = rs.filter((r) => matchesSingles(r, f, null));
+  MULTI_FILTERS.forEach((d) => {
+    const entries = distinct(scoped.filter((r) => !d.usageOnly || r.kind === 'usage'), d.key, (r) => d.key(r));
+    const valid = new Set(entries.map(([v]) => v));
+    f[d.field] = f[d.field].filter((v) => valid.has(v)); // a selection that no longer exists is dropped
+    fillMulti(d, entries, f[d.field]);
+  });
 }
 
-const FILTER_FIELDS = { fSubscription: 'subscriptionId', fResourceGroup: 'resourceGroup', fProject: 'projectId', fAgent: 'agent', fModel: 'model' };
-Object.entries(FILTER_FIELDS).forEach(([id, field]) => $(id).addEventListener('change', () => { dash.filters[field] = $(id).value; renderAll(false); }));
+SINGLE_FILTERS.forEach((d) => $(d.control).addEventListener('change', () => { dash.filters[d.field] = $(d.control).value; renderAll(); }));
+// Close an open multi-select drop-down when clicking elsewhere.
+document.addEventListener?.('click', (e) => {
+  MULTI_FILTERS.forEach((d) => { const box = $(d.control); if (box && box.open && !(e.target?.closest && e.target.closest(`#${d.control}`))) box.open = false; });
+});
 $('btnClearFilters').addEventListener('click', clearFilters);
 $('hideIdle').addEventListener('change', () => { dash.filters.hideIdle = $('hideIdle').checked; renderAll(false); });
 $('showPeriods').addEventListener('change', () => { dash.byPeriod = $('showPeriods').checked; renderAll(false); });
@@ -664,22 +753,25 @@ window.addEventListener?.('resize', () => {
   resizeTimer = setTimeout(() => { if (dash.report && !$('viewer').classList.contains('hidden')) renderAll(false); }, 150);
 });
 
-// Top 5 consumers of one dimension. The list ignores that dimension's own filter, so the other entries stay visible and
-// clicking one swaps the selection; clicking the selected entry clears it.
+// Top 5 consumers of one dimension. Both lists ignore the agent and model selection (they respect tenant, subscription, resource
+// group, region and project), so every candidate stays visible: selected rows are highlighted, the others dimmed. Clicking a row
+// selects only that one (and, through the cascade, the models it used or the agents that used it); clicking the only selected
+// row clears the selection.
 function renderTop(boxId, field, keyFn, records) {
   const box = $(boxId);
   box.innerHTML = '';
-  const top = topN(applyFilters(records, { ...dash.filters, [field]: '' }), keyFn, 5);
+  const top = topN(applyFilters(records, { ...dash.filters, agents: [], models: [] }), keyFn, 5);
   if (top.length === 0) { box.appendChild(el('div', 'hint', 'No usage in this window.')); return; }
   const max = top[0].totals.total || 1;
-  const selected = dash.filters[field];
+  const selected = dash.filters[field] || [];
   top.forEach((e, i) => {
     const selectable = !!e.name;
-    const row = el(selectable ? 'button' : 'div', `top-row${selected && e.name === selected ? ' selected' : ''}${selected && e.name !== selected ? ' dim' : ''}`);
+    const isSel = selected.includes(e.name);
+    const row = el(selectable ? 'button' : 'div', `top-row${isSel ? ' selected' : ''}${selected.length && !isSel ? ' dim' : ''}`);
     if (selectable) {
       row.type = 'button';
-      row.title = e.name === selected ? 'Click to remove this filter' : `Click to filter the dashboard to ${e.name}`;
-      row.addEventListener('click', () => setFilter(field, e.name === dash.filters[field] ? '' : e.name));
+      row.title = isSel && selected.length === 1 ? 'Click to remove this filter' : `Click to filter the dashboard to ${e.name}`;
+      row.addEventListener('click', () => setFilter(field, isSel && selected.length === 1 ? [] : [e.name]));
     } else row.title = 'Usage without a name cannot be used as a filter';
     row.appendChild(el('div', 'top-rank', String(i + 1)));
     row.appendChild(el('div', 'top-name', e.name || '(unattributed)'));
@@ -699,41 +791,35 @@ function renderTop(boxId, field, keyFn, records) {
 }
 
 function renderTops(records) {
-  renderTop('topAgents', 'agent', (r) => r.agent, records);
-  renderTop('topModels', 'model', (r) => r.model, records);
+  renderTop('topAgents', 'agents', (r) => r.agent, records);
+  renderTop('topModels', 'models', (r) => r.model, records);
 }
 
-const FILTER_LABELS = { subscriptionId: 'Subscription', resourceGroup: 'Resource group', projectId: 'Foundry project', agent: 'Agent', model: 'Model' };
-const FILTER_CONTROLS = { subscriptionId: 'fSubscription', resourceGroup: 'fResourceGroup', projectId: 'fProject', agent: 'fAgent', model: 'fModel' };
-
-function setFilter(field, value) {
-  dash.filters[field] = value;
-  const sel = $(FILTER_CONTROLS[field]);
-  if (sel) sel.value = value;
-  renderAll(false);
+function setFilter(field, values) {
+  dash.filters = field === 'agents' ? cascadeAgents(dash.records, dash.filters, values) : cascadeModels(dash.records, dash.filters, values);
+  renderAll();
 }
 
-function activeFilterCount() {
-  return Object.keys(FILTER_LABELS).filter((k) => dash.filters[k]).length;
+function activeFilterTexts() {
+  const out = SINGLE_FILTERS.filter((d) => dash.filters[d.field]).map((d) => {
+    const opt = $(d.control)?.selectedOptions?.[0];
+    return `${d.label} = ${(opt && opt.textContent) || dash.filters[d.field]}`;
+  });
+  MULTI_FILTERS.forEach((d) => { if (dash.filters[d.field].length) out.push(`${d.label} = ${dash.filters[d.field].join(', ')}`); });
+  return out;
 }
 
 function renderFilterState() {
-  const n = activeFilterCount();
-  $('btnClearFilters').disabled = n === 0;
-  $('activeFilters').textContent = n
-    ? `Showing only: ${Object.keys(FILTER_LABELS).filter((k) => dash.filters[k]).map((k) => `${FILTER_LABELS[k]} = ${filterText(k)}`).join(' · ')}`
-    : 'Showing everything in the selected scope and date range.';
-}
-
-function filterText(field) {
-  const sel = $(FILTER_CONTROLS[field]);
-  const opt = sel?.selectedOptions?.[0];
-  return (opt && opt.textContent) || dash.filters[field];
+  const active = activeFilterTexts();
+  $('btnClearFilters').disabled = active.length === 0;
+  $('activeFilters').textContent = active.length
+    ? `Showing only: ${active.join(' · ')}`
+    : 'Showing everything in the selected date range.';
 }
 
 function clearFilters() {
-  Object.keys(FILTER_LABELS).forEach((k) => { dash.filters[k] = ''; const sel = $(FILTER_CONTROLS[k]); if (sel) sel.value = ''; });
-  if (dash.report) renderAll(false); else renderFilterState();
+  dash.filters = { ...dash.filters, tenantId: '', subscriptionId: '', resourceGroup: '', region: '', projectId: '', agents: [], models: [] };
+  if (dash.report) renderAll(); else renderFilterState();
 }
 
 function renderPeriodTable(records) {
@@ -849,6 +935,9 @@ function currentFiltered() {
 
 function renderAll(refresh = true) {
   if (!dash.report) return;
+  if (dash.report.windowStartUtc && dash.report.windowEndUtc) {
+    dash.grain = autoGrain(String(dash.report.windowStartUtc).slice(0, 10), String(dash.report.windowEndUtc).slice(0, 10));
+  }
   if (refresh) refreshFilters();
   const records = currentFiltered();
   const totals = totalsOf(records);
@@ -856,8 +945,6 @@ function renderAll(refresh = true) {
   const root = buildTree(records, { tenantLabel: `Tenant: ${tenantLabel}`, byPeriod: dash.byPeriod, grain: dash.grain });
   if (dash.expanded.size === 0 || !dash.expanded.has('root')) dash.expanded = defaultExpanded(root);
   $('dashBody').classList.remove('hidden');
-  const win = dash.report.windowStartUtc ? `${String(dash.report.windowStartUtc).slice(0, 10)} → ${String(dash.report.windowEndUtc).slice(0, 10)} UTC` : '';
-  $('reportSubtitle').textContent = [tenantLabel, `${new Set(dash.records.map((r) => r.subscriptionId).filter(Boolean)).size} subscription(s)`, win].filter(Boolean).join('  ·  ');
   renderFilterState();
   renderKpis(records, totals);
   renderTrend(records, totals);
@@ -919,52 +1006,27 @@ async function loadScope() {
   let subs = [];
   try { subs = await api.get(`/api/subscriptions?tenantId=${encodeURIComponent(dash.tenantId || '')}`); } catch { /* handled below */ }
   dash.allSubs = (Array.isArray(subs) ? subs : []).map((s) => ({ id: s.id, name: s.name }));
-  const saved = (window.savedConfig?.subscriptionIds || []).filter((id) => dash.allSubs.some((s) => s.id === id));
-  dash.scope = new Set(saved.length ? saved : dash.allSubs.map((s) => s.id));
-  renderScope();
+  // Every subscription of the signed-in tenant is scanned; the Subscription filter narrows the view afterwards.
+  dash.scope = new Set(dash.allSubs.map((s) => s.id));
   if (dash.allSubs.length === 0) {
     $('viewerStatus').className = 'status err';
     $('viewerStatus').textContent = 'No subscriptions are available. Sign in with the Azure CLI (or use "New setup / change sign-in") and try again.';
   }
 }
 
-function renderScope() {
-  $('scopeTitle').textContent = `Scope: ${dash.scope.size} of ${dash.allSubs.length} subscription(s)`;
-  const list = $('scopeList');
-  list.innerHTML = '';
-  dash.allSubs.forEach((s) => {
-    const row = el('label', 'checkrow');
-    const cb = document.createElement('input');
-    cb.type = 'checkbox';
-    cb.checked = dash.scope.has(s.id);
-    cb.addEventListener('change', () => {
-      if (cb.checked) dash.scope.add(s.id); else dash.scope.delete(s.id);
-      $('scopeTitle').textContent = `Scope: ${dash.scope.size} of ${dash.allSubs.length} subscription(s)`;
-    });
-    row.appendChild(cb);
-    row.appendChild(el('span', '', `${s.name} (${s.id})`));
-    list.appendChild(row);
-  });
-}
-
+// Header: where the data comes from (left) and who is looking at it (right).
 function setSourceUi() {
-  const local = !HOSTED && $('dashSource').value === 'local';
-  $('scopeBox').classList.toggle('hidden', !local);
-  const cfg = window.savedConfig || {};
-  $('viewerAppInfo').innerHTML = '';
-  let rows;
-  if (HOSTED) rows = [['Source', 'Live report from this app (read-only; the subscriptions were chosen when it was deployed)'], ['Address', window.location?.host || '']];
-  else if (local) rows = [['Source', 'Your Azure sign-in (read-only, nothing is deployed)'], ['Signed in as', dash.account || $('whoami').textContent]];
-  else rows = [['Source', 'Deployed app (managed identity, scope set at deploy time)'], ['App', cfg.appName], ['App URL', cfg.appUrl], ['Resource group', cfg.resourceGroup]];
-  rows.filter(([, v]) => v).forEach(([k, v]) => {
-    const row = el('div', 'row');
-    row.appendChild(el('span', 'k', k));
-    row.appendChild(el('span', 'v', String(v)));
-    $('viewerAppInfo').appendChild(row);
-  });
+  $('reportSubtitle').textContent = HOSTED
+    ? 'Source: live report from this app (read-only; the subscriptions were chosen when it was deployed)'
+    : 'Source: live from Azure using your sign-in (read-only, nothing is deployed)';
+  const who = $('headWho');
+  who.innerHTML = '';
+  const label = HOSTED ? 'Address' : 'Signed in as';
+  const value = HOSTED ? (window.location?.host || '') : (dash.account || $('whoami').textContent.replace('—', '').trim());
+  if (!value) return;
+  who.appendChild(el('span', 'who-k', label));
+  who.appendChild(el('span', 'who-v', value));
 }
-
-$('dashSource').addEventListener('change', () => { stopLive(); dash.report = null; $('dashBody').classList.add('hidden'); setSourceUi(); });
 
 function stopLive() {
   clearTimeout(liveTimer);
@@ -1065,8 +1127,8 @@ async function runReport(live = false, generation = liveGeneration) {
   const status = $('viewerStatus');
   if (!startDate || !endDate) { status.className = 'status err'; status.textContent = 'Choose both a start date and an end date.'; return; }
   if (startDate > endDate) { status.className = 'status err'; status.textContent = 'The start date must be on or before the end date.'; return; }
-  const source = HOSTED ? 'hosted' : $('dashSource').value;
-  if (source === 'local' && dash.scope.size === 0) { status.className = 'status err'; status.textContent = 'Select at least one subscription in the scope.'; return; }
+  const source = HOSTED ? 'hosted' : 'local';
+  if (source === 'local' && dash.scope.size === 0) { status.className = 'status err'; status.textContent = 'No subscriptions are available to report on.'; return; }
 
   reportRunning = true;
   $('btnRunReport').disabled = true;
@@ -1076,7 +1138,6 @@ async function runReport(live = false, generation = liveGeneration) {
     if (!HOSTED) await ensureTenant();
     let r;
     if (source === 'hosted') r = await api.get(`/api/usage?startDate=${encodeURIComponent(startDate)}&endDate=${encodeURIComponent(endDate)}`);
-    else if (source === 'app') r = await api.post('/api/app-usage', { startDate, endDate });
     else r = await api.post('/api/usage', { subscriptionIds: [...dash.scope], startDate, endDate, tenantId: dash.tenantId, tenantName: dash.tenantName });
     if (live && (generation !== liveGeneration || !$('liveMetrics').checked)) return;
     if (HOSTED && isKeyRejected(r)) { stopLive(); showKeyGate('That API key was not accepted. Check it and try again.'); return; }
@@ -1128,7 +1189,6 @@ async function openDashboard(from) {
   $('viewer').classList.remove('hidden');
   $('keyGate').classList.add('hidden');
   if (HOSTED) {
-    setGrain('day');
     applyRange('7');
     loadLiveInterval();
     clearFilters();
@@ -1136,11 +1196,7 @@ async function openDashboard(from) {
     runReport();
     return;
   }
-  const hasApp = !!(window.savedConfig || {}).appUrl;
-  $('optDeployedApp').disabled = !hasApp;
-  $('dashSource').value = 'local';
   setSourceUi();
-  setGrain('day');
   applyRange('7');
   loadLiveInterval();
   clearFilters();

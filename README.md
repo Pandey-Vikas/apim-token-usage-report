@@ -65,7 +65,7 @@ which rejects requests without the key.
 - **Find the key / print both links:** `.\scripts\verify-deployment.ps1 -ResourceGroup <rg> -AppName <app>`, or
   `az webapp config appsettings list -g <rg> -n <app> --query "[?name=='REPORTS_API_KEY'].value | [0]" -o tsv`.
 - **Rotate the key** (to revoke old links): `az webapp config appsettings set -g <rg> -n <app> --settings REPORTS_API_KEY=<new-key>`.
-- In this hosted view the subscriptions are the ones chosen at deploy time; there is no data-source or scope picker, and no Azure sign-in is
+- In this hosted view the subscriptions are the ones chosen at deploy time; the Subscription filter narrows what you see, and no Azure sign-in is
   needed for viewers. To change the scope, re-run `.\scripts\deploy-foundry-report.ps1`.
 
 ---
@@ -88,19 +88,27 @@ Application Insights) → Projects → Agents → Models**, with Daily / Weekly 
    Listing agents that have no activity is opt-in (*Foundry User* role on each project) because that role can also
    list account keys and connection secrets.
 
-**Dashboard** – a Power BI-style report, top to bottom: **Scope** → **Date range** (with the *Quick range* buttons on the same line) → **Filters**
-(subscription, resource group, project, agent, model, plus **Clear filters**) → **Token breakdown** cards → a multi-line **chart** → **Top 5 agents** and
-**Top 5 models** → the **Detailed report** (expandable Tenant › Subscription › RG › Project › Agent › Model matrix with Azure portal links and
-"Break down by period"), then a by-period table. Detail CSV and grouped CSV export are built in.
+**Dashboard** – a Power BI-style report, top to bottom:
 
-- **Group by (Day / Week / Month):** the time bucket used by the chart, the "By period" table, the peak card, "Break down by period" in the
-  detailed report and the detail CSV export. Weeks run Monday to Sunday and months are calendar months, both in UTC. It only changes how
-  usage is bucketed over time; totals, cost and the per-agent numbers are the same whichever you choose.
+1. **Header** – the report title, the **Source** line (live from Azure with your sign-in, or the deployed app) and, on the right, who is signed in
+   (the app's address in the hosted view), plus the Light/Dark toggle.
+2. **Filters** – **Tenant, Subscription, Resource group, Region**, then the sub-filters **Foundry project, Agents, Models**, and **Clear filters**.
+   Every choice narrows the others. Everything in the signed-in tenant is scanned; the filters only narrow the view.
+3. **Date range** (with the *Quick range* buttons on the same line), **Run report** and the live-refresh interval.
+4. **Token breakdown** cards, a multi-line **chart**, **Top 5 agents** and **Top 5 models**, then the **Detailed report** (expandable
+   Tenant › Subscription › RG › Project › Agent › Model matrix with Azure portal links and "Break down by period") and a by-period table.
+   Detail CSV and grouped CSV export are built in.
+
+- **Agents and models move together:** *Agents* and *Models* are multi-select. Choosing an agent also selects every model it used; choosing a model
+  also selects every agent that used it (unticking everything clears both). Selecting several agents selects the union of their models.
+- **Time bucket (automatic):** there is no Group by switch. The chart, the by-period table, the peak card, "Break down by period" and the detail CSV
+  use **days** for ranges up to 31 days, **weeks** (Monday to Sunday) up to about 6 months, and **months** beyond, all in UTC. Totals and cost
+  are the same whichever bucket applies.
 - **Light / dark:** the header button switches the report between a light (Power BI) and a dark theme; the choice is remembered in the browser.
 - **Token breakdown:** total, input (prompt), output (completion), cached input and uncached input are always shown; *reasoning* and *cache write* tokens appear
   only when your telemetry reports them (Foundry traces currently carry input, output and cached tokens only). Each card has its own colour and toggles that line
-  on the chart. The chart has Day/Week/Month grain, a legend, and a hover read-out of every line.
-- **Top 5:** clicking an agent or model filters the whole dashboard (cards, chart, matrix); click again or use *Clear filters* to remove it.
+  on the chart. The chart has a legend and a hover read-out of every line.
+- **Top 5:** both lists respect Tenant, Subscription, Resource group, Region and Project but not the agent/model selection, so every candidate stays visible;\n  selected rows are highlighted and the rest dimmed. Clicking one filters the whole dashboard (and, through the cascade, its models or agents); click it again or use *Clear filters* to remove it.
 - **Latency:** *Avg model latency* is the average time of one model (LLM) request. *Avg agent run* is the average end-to-end time of a whole agent run
   (`invoke_agent` span: all model calls, tool calls and waits), so it is usually longer. Each run's time is counted once, on its first model call.
 - **Live refresh:** tick *Live refresh every* and choose a number of **minutes or hours** (1 minute to 24 hours, default 5 minutes, remembered in the browser).

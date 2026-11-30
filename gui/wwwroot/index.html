@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Foundry Token Usage Report</title>
 <!--HOSTED-->
-<link rel="stylesheet" href="styles.css?v=13">
+<link rel="stylesheet" href="styles.css?v=14">
 </head>
 <body>
 <div class="app" id="appRoot">
@@ -213,41 +213,44 @@
   <!-- Report dashboard -->
   <section class="panel hidden" id="viewer">
     <div class="viewer-head">
-      <div>
+      <div class="head-left">
         <h2>Foundry token usage</h2>
         <div class="subtitle" id="reportSubtitle"></div>
       </div>
-      <div class="head-actions">
-        <button class="secondary" id="btnTheme" type="button" title="Switch between light and dark" aria-pressed="false">🌙 Dark</button>
-        <button class="secondary hosted-only" id="btnLock" type="button" title="Forget the API key in this browser tab">🔒 Sign out</button>
-        <button class="secondary" id="btnViewerBack">← Back</button>
-      </div>
-    </div>
-    <div id="viewerAppInfo" class="summary"></div>
-
-    <div class="controls">
-      <div>
-        <label for="dashSource">Data source</label>
-        <select id="dashSource">
-          <option value="local">Live from Azure (my sign-in)</option>
-          <option value="app" id="optDeployedApp">Deployed app</option>
-        </select>
-      </div>
-      <div id="periodControls">
-        <label>Group by <span class="muted">(time bucket)</span></label>
-        <div class="seg" id="grainButtons">
-          <button type="button" class="chip active" data-grain="day" title="One point / row per calendar day (UTC)">Day</button>
-          <button type="button" class="chip" data-grain="week" title="One point / row per week, Monday to Sunday (UTC)">Week</button>
-          <button type="button" class="chip" data-grain="month" title="One point / row per calendar month (UTC)">Month</button>
+      <div class="head-right">
+        <div class="who" id="headWho"></div>
+        <div class="head-actions">
+          <button class="secondary" id="btnTheme" type="button" title="Switch between light and dark" aria-pressed="false">🌙 Dark</button>
+          <button class="secondary hosted-only" id="btnLock" type="button" title="Forget the API key in this browser tab">🔒 Sign out</button>
+          <button class="secondary" id="btnViewerBack">← Back</button>
         </div>
-        <div class="hint grain-hint" id="grainHint"></div>
       </div>
     </div>
 
-    <details id="scopeBox" class="advanced">
-      <summary><span id="scopeTitle">Scope: all subscriptions</span> <span class="muted">— choose which subscriptions to report on</span></summary>
-      <div id="scopeList" class="checklist"></div>
-    </details>
+    <section class="block" aria-labelledby="filterTitle">
+      <div class="block-head">
+        <div class="block-title" id="filterTitle">Filters</div>
+        <button class="secondary small" id="btnClearFilters" type="button" disabled>Clear filters</button>
+      </div>
+      <div class="filters filters-main">
+        <div class="field"><label for="fTenant">Tenant</label><select id="fTenant"><option value="">All tenants</option></select></div>
+        <div class="field"><label for="fSubscription">Subscription</label><select id="fSubscription"><option value="">All subscriptions</option></select></div>
+        <div class="field"><label for="fResourceGroup">Resource group</label><select id="fResourceGroup"><option value="">All resource groups</option></select></div>
+        <div class="field"><label for="fRegion">Region</label><select id="fRegion"><option value="">All regions</option></select></div>
+      </div>
+      <div class="filters filters-sub">
+        <div class="field"><label for="fProject">Foundry project</label><select id="fProject"><option value="">All Foundry projects</option></select></div>
+        <div class="field">
+          <label id="fAgentLabel">Agents</label>
+          <details class="msel" id="fAgent"><summary id="fAgentText">All agents</summary><div class="msel-panel" id="fAgentList"></div></details>
+        </div>
+        <div class="field">
+          <label id="fModelLabel">Models</label>
+          <details class="msel" id="fModel"><summary id="fModelText">All models</summary><div class="msel-panel" id="fModelList"></div></details>
+        </div>
+      </div>
+      <div id="activeFilters" class="hint">Choosing an agent selects the models it used; choosing a model selects the agents that used it.</div>
+    </section>
 
     <section class="block" aria-labelledby="rangeTitle">
       <div class="block-title" id="rangeTitle">Date range</div>
@@ -293,20 +296,6 @@
       <div id="viewerStatus" class="status" aria-live="polite"></div>
     </section>
 
-    <section class="block" aria-labelledby="filterTitle">
-      <div class="block-head">
-        <div class="block-title" id="filterTitle">Filters</div>
-        <button class="secondary small" id="btnClearFilters" type="button" disabled>Clear filters</button>
-      </div>
-      <div class="filters">
-        <div class="field"><label for="fSubscription">Subscription</label><select id="fSubscription"></select></div>
-        <div class="field"><label for="fResourceGroup">Resource group</label><select id="fResourceGroup"></select></div>
-        <div class="field"><label for="fProject">Foundry project</label><select id="fProject"></select></div>
-        <div class="field"><label for="fAgent">Agent</label><select id="fAgent"></select></div>
-        <div class="field"><label for="fModel">Model</label><select id="fModel"></select></div>
-      </div>
-      <div id="activeFilters" class="hint"></div>
-    </section>
     <div id="dashBody" class="hidden">
       <h3 class="section-h">Token breakdown <span class="muted">— click a card to show or hide its line on the chart</span></h3>
       <div id="kpiCards" class="kpis kpis-tokens"></div>
@@ -385,6 +374,6 @@
   </footer>
 </div>
 <script src="wizard.js?v=3"></script>
-<script src="dashboard.js?v=7"></script>
+<script src="dashboard.js?v=8"></script>
 </body>
 </html>
